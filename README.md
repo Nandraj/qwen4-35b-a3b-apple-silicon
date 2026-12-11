@@ -12,7 +12,7 @@ pip install -U "huggingface_hub[cli]"    # provides `hf`
 ./fetch.sh      # downloads ~32 GB of model files into ./models   (./fetch.sh dflash for the optional drafter)
 ./run.sh serve  # OpenAI-compatible API + web UI on http://127.0.0.1:8080
 ```
-Options (env vars): `PORT`, `HOST_ADDR` (0.0.0.0 to expose on the network), `API_KEY` (optional auth), `CTX` (context tokens, default 32768),
+Options (env vars): `PORT`, `HOST_ADDR` (0.0.0.0 to expose on the network), `API_KEY` (optional auth), `ALIAS` (model name shown to API clients), `NP` (parallel request slots, default 1), `CTX` (context tokens, default 32768),
 `CACHE` (GPU expert cache MiB), `SPEC=mtp|dflash2|none`. Modes: `./run.sh chat | serve | bench`.
 Example: `API_KEY=$(openssl rand -hex 24) HOST_ADDR=0.0.0.0 PORT=9000 CTX=65536 ./run.sh serve`
 

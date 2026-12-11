@@ -1,5 +1,5 @@
 #!/bin/zsh
-# ./run.sh [chat|serve|bench] [QUANT]      env: API_KEY=<optional> HOST_ADDR=127.0.0.1 PORT=8080 CTX=tokens CACHE=<MiB> SPEC=mtp|dflash2|none SPEC_N=3
+# ./run.sh [chat|serve|bench] [QUANT]      env: ALIAS=<model name for API> NP=1 API_KEY=<optional> HOST_ADDR=127.0.0.1 PORT=8080 CTX=tokens CACHE=<MiB> SPEC=mtp|dflash2|none SPEC_N=3
 MODE=${1:-chat}; Q=${2:-UD-IQ4_XS}; H=$(cd $(dirname $0); pwd)
 M=$H/models/$Q/Qwen4-35B-A3B-$Q-00001-of-00002.gguf; B=$H/llama.cpp/build/bin
 CTX=${CTX:-32768}
@@ -21,6 +21,8 @@ COMMON=(-m $M -ngl 99 --cpu-moe --no-repack --moe-cache-mib $CACHE -ot per_layer
 case $MODE in
   chat)  exec $B/llama-cli $COMMON --temp 0.7 --top-p 0.8 --top-k 20 ;;
   serve) KEYARGS=(); [[ -n $API_KEY ]] && KEYARGS=(--api-key $API_KEY)   # optional
+         [[ -n $ALIAS ]] && KEYARGS+=(--alias $ALIAS)                      # optional: model name clients see/use
+         KEYARGS+=(-np ${NP:-1})                                           # parallel slots; 1 = single user (default)
          exec $B/llama-server $COMMON --host ${HOST_ADDR:-127.0.0.1} --port ${PORT:-8080} "${KEYARGS[@]}" ;;
   bench) exec $B/llama-cli $COMMON --temp 0 -st -p "Write a Python function that merges two sorted lists, with explanation." -n 200 </dev/null 2>&1 | grep -E "Prompt:|rror" ;;
 esac
