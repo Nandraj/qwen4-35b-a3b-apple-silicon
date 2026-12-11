@@ -1,0 +1,6 @@
+# big / generated: never commit (anchored to repo root so llama.cpp/src/models etc. stay)
+/models/
+/engine/
+/llama.cpp/build/
+/*.log
+.DS_Store

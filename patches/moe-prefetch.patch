@@ -1,0 +1,271 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487..66d9321 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -20,6 +20,7 @@ set(LLAMA_CORE_SOURCES
+     llama-graph.cpp
+     llama-hparams.cpp
+     llama-impl.cpp
++    llama-moe-prefetch.cpp
+     llama-io.cpp
+     llama-kv-cache.cpp
+     llama-kv-cache-iswa.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 802516b..3e29d18 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-context.h"
++#include "llama-moe-prefetch.h"
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -237,6 +238,9 @@ llama_context::llama_context(
+ 
+     cparams.cb_eval           = params.cb_eval;
+     cparams.cb_eval_user_data = params.cb_eval_user_data;
++    if (cparams.cb_eval == nullptr && llama_moe_prefetch_enabled()) {
++        cparams.cb_eval = llama_moe_prefetch_cb;
++    }
+ 
+     cparams.ctx_other = nullptr;
+ 
+diff --git a/src/llama-moe-prefetch.cpp b/src/llama-moe-prefetch.cpp
+new file mode 100644
+index 0000000..3c74127
+--- /dev/null
++++ b/src/llama-moe-prefetch.cpp
+@@ -0,0 +1,170 @@
++#include "llama-moe-prefetch.h"
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace {
++
++constexpr int MAX_LAYERS = 256;
++constexpr int MAX_T      = 4;
++
++struct layer_info {
++    ggml_tensor * t[MAX_T] = {};
++    int           n        = 0;
++};
++
++struct range { const char * p; size_t n; };
++
++struct state {
++    layer_info layers[MAX_LAYERS];
++
++    bool stats = false;
++    bool dry   = false;
++    int  extra = 4;
++
++    // worker pool
++    std::mutex              mu;
++    std::condition_variable cv;
++    std::deque<range>       q;
++    std::vector<std::thread> workers;
++    bool                    stop = false;
++
++    // stats
++    std::mutex            smu;
++    std::vector<int32_t>  pred[MAX_LAYERS];   // last predicted ids of the last token, per layer
++    std::atomic<uint64_t> hit{0}, tot{0}, bytes{0};
++    std::atomic<uint64_t> calls{0};
++
++    void worker() {
++        const size_t page = (size_t) getpagesize();
++        for (;;) {
++            range r;
++            {
++                std::unique_lock<std::mutex> lk(mu);
++                cv.wait(lk, [&] { return stop || !q.empty(); });
++                if (stop && q.empty()) return;
++                r = q.front(); q.pop_front();
++            }
++            // fault the pages in; the kernel clusters the reads. Plain reads: weights are never written.
++            volatile char sink = 0;
++            for (size_t o = 0; o < r.n; o += page) sink ^= r.p[o];
++            (void) sink;
++        }
++    }
++
++    state() {
++        const char * e = getenv("LLAMA_MOE_PREFETCH_EXTRA");   if (e) extra = atoi(e);
++        const char * s = getenv("LLAMA_MOE_PREFETCH_STATS");   stats = s && atoi(s);
++        const char * d = getenv("LLAMA_MOE_PREFETCH_DRY");     dry = d && atoi(d);
++        const char * t = getenv("LLAMA_MOE_PREFETCH_THREADS"); int nt = t ? atoi(t) : 4;
++        for (int i = 0; i < nt; i++) workers.emplace_back([this] { worker(); });
++    }
++
++    ~state() {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            stop = true;
++        }
++        cv.notify_all();
++        for (auto & w : workers) w.join();
++        if (stats) report();
++    }
++
++    void report() {
++        const uint64_t tot_ = tot.load();
++        fprintf(stderr, "[moe-prefetch] predicted-in-actual: %llu/%llu = %.1f%% | prefetched %.2f GiB\n",
++                (unsigned long long) hit.load(), (unsigned long long) tot_,
++                tot_ ? 100.0 * hit.load() / tot_ : 0.0, bytes.load() / 1073741824.0);
++    }
++};
++
++state & st() { static state s; return s; }
++
++bool env_on() {
++    static const bool on = [] { const char * e = getenv("LLAMA_MOE_PREFETCH"); return e && atoi(e) != 0; }();
++    return on;
++}
++
++int layer_of(const ggml_tensor * t, const char * prefix) {
++    const size_t n = strlen(prefix);
++    if (strncmp(t->name, prefix, n) != 0 || t->name[n] != '-') return -1;
++    return atoi(t->name + n + 1);
++}
++
++} // namespace
++
++bool llama_moe_prefetch_enabled() { return env_on(); }
++int  llama_moe_prefetch_extra()   { return st().extra; }
++bool llama_moe_prefetch_stats()   { return env_on() && st().stats; }
++
++void llama_moe_prefetch_register(int il, ggml_tensor * a, ggml_tensor * b, ggml_tensor * c, ggml_tensor * d) {
++    if (!env_on() || il < 0 || il >= MAX_LAYERS) return;
++    auto & L = st().layers[il];
++    L.n = 0;
++    for (ggml_tensor * t : { a, b, c, d }) {
++        // only host memory can be faulted in by touching it (mmap'd or malloc'd experts)
++        if (t && t->buffer && t->data && ggml_backend_buffer_is_host(t->buffer) && L.n < MAX_T) L.t[L.n++] = t;
++    }
++}
++
++bool llama_moe_prefetch_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
++    const bool is_spec = strncmp(t->name, "spec_topk", 9) == 0;
++    const bool is_real = !is_spec && st().stats && strncmp(t->name, "ffn_moe_topk", 12) == 0;
++    if (ask) return is_spec || is_real;
++
++    auto & S = st();
++    const int il = layer_of(t, is_spec ? "spec_topk" : "ffn_moe_topk");
++    if (il < 0 || il >= MAX_LAYERS) return true;
++
++    const int64_t k  = t->ne[0];
++    const int64_t nt = t->ne[1];
++    std::vector<int32_t> ids((size_t) (k * nt));
++    ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++    if (is_spec) {
++        const layer_info & L = S.layers[il];
++        for (int j = 0; j < (S.dry ? 0 : L.n); j++) {
++            ggml_tensor * w = L.t[j];
++            const size_t slice = w->nb[2];
++            for (int32_t e : ids) {
++                if (e < 0 || e >= w->ne[2]) continue;
++                const char * p = (const char *) w->data + (size_t) e * slice;
++                {
++                    std::lock_guard<std::mutex> lk(S.mu);
++                    S.q.push_back({ p, slice });
++                }
++                S.bytes += slice;
++            }
++        }
++        S.cv.notify_all();
++        if (S.stats) {
++            std::lock_guard<std::mutex> lk(S.smu);
++            S.pred[il] = ids;   // keep the last token's prediction for the stats comparison
++        }
++    } else {
++        std::lock_guard<std::mutex> lk(S.smu);
++        const auto & P = S.pred[il];
++        if (!P.empty() && (int64_t) P.size() >= k * nt) {
++            for (int64_t i = 0; i < k * nt; i++) {
++                const int64_t tok = i / k;
++                const size_t  pk  = (size_t) (P.size() / nt);   // predicted width per token
++                bool found = false;
++                for (size_t j = 0; j < pk; j++) found |= P[(size_t) tok * pk + j] == ids[i];
++                S.hit += found;
++                S.tot++;
++            }
++        }
++        if (il == 0 && (++S.calls % 64) == 0) S.report();
++    }
++    return true;
++}
+diff --git a/src/llama-moe-prefetch.h b/src/llama-moe-prefetch.h
+new file mode 100644
+index 0000000..6c5d494
+--- /dev/null
++++ b/src/llama-moe-prefetch.h
+@@ -0,0 +1,26 @@
++#pragma once
++// Speculative MoE expert prefetch for models whose routed experts live in mmap'd host memory
++// (e.g. --cpu-moe on a machine with less RAM than the model).
++//
++// The graph computes a cheap "peek" of each layer's router *before* the layer's attention runs
++// (see qwen4exp.cpp); the eval callback reads the predicted expert ids and worker threads fault the
++// predicted experts' pages in from the SSD while attention computes. The real routing is untouched,
++// so output is bit-identical with or without prefetch: only I/O timing changes.
++//
++// env: LLAMA_MOE_PREFETCH=1        enable
++//      LLAMA_MOE_PREFETCH_EXTRA=N  prefetch top-(k+N) predicted experts (default 4)
++//      LLAMA_MOE_PREFETCH_THREADS=N I/O threads (default 4)
++//      LLAMA_MOE_PREFETCH_STATS=1  print predictor hit rate + prefetch volume
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++bool llama_moe_prefetch_enabled();
++int  llama_moe_prefetch_extra();
++bool llama_moe_prefetch_stats();
++
++// remember where layer il's expert tensors live (nullptr entries are ignored)
++void llama_moe_prefetch_register(int il, ggml_tensor * a, ggml_tensor * b, ggml_tensor * c, ggml_tensor * d);
++
++// ggml_backend_sched_eval_callback
++bool llama_moe_prefetch_cb(struct ggml_tensor * t, bool ask, void * user_data);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 29950e3..546a12b 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "../llama-moe-prefetch.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -516,6 +517,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+         }
+ 
++        // speculative router peek: route on the residual *before* this layer's attention is added,
++        // so the SSD reads of the predicted experts overlap attention. Pure I/O hint, routing is unchanged.
++        if (llama_moe_prefetch_enabled() && n_tokens <= 4 && model.layers[il].ffn_gate_inp != nullptr) {
++            const auto & ly = model.layers[il];
++            llama_moe_prefetch_register(il, ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_gate_up_exps, ly.ffn_down_exps);
++            hc_mix pk = build_hc_mix(res_hc, ly.hc_ffn_norm, ly.hc_ffn_down, ly.hc_ffn_up,
++                                     ly.hc_ffn_inject, ly.hc_ffn_down_inject, il);
++            ggml_tensor * lg = ggml_mul_mat(ctx0, ly.ffn_gate_inp, pk.cur);
++            const int kk = (int) std::min<int64_t>(n_expert, n_expert_used + llama_moe_prefetch_extra());
++            ggml_tensor * tk = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, lg, kk));
++            cb(tk, "spec_topk", il);
++            ggml_build_forward_expand(gf, tk);
++        }
++
+         hc_mix attn_mix = build_hc_mix(res_hc,
+                 model.layers[il].hc_attn_norm,
+                 model.layers[il].hc_attn_down,
